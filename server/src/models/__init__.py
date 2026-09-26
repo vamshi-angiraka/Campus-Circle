@@ -25,10 +25,14 @@ from src.models.audit_log import AuditLog
 from src.models.login_session import LoginSession
 from src.models.user_activity import UserActivity
 from src.models.review import Review
+from src.models.otp_verification import OTPVerification
+from src.models.registration_session import RegistrationSession
+from src.models.login_attempt import LoginAttempt
 
 __all__ = [
     "Base", "User", "College", "Department", "Category", "Listing", "ListingMedia",
     "Favorite", "Comment", "UserFollow", "Conversation", "ConversationParticipant",
     "Message", "Offer", "Notification", "NotificationPreference", "Report",
     "UserBlock", "AuditLog", "LoginSession", "UserActivity", "Review",
+    "OTPVerification", "RegistrationSession", "LoginAttempt",
 ]

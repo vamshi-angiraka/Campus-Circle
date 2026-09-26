@@ -1,11 +1,9 @@
-"""Static seed data. Kept separate from runner logic for clarity."""
+"""Reference data that is safe to load in every environment (including production).
 
-COLLEGES = [
-    {"name": "Example Engineering College", "short_name": "EEC", "city": "Hyderabad",
-     "state": "Telangana", "country": "India"},
-    {"name": "Example University", "short_name": "EU", "city": "Hyderabad",
-     "state": "Telangana", "country": "India"},
-]
+Colleges are deliberately NOT here: real institutions are loaded with
+`python -m src.seed.import_colleges <file.csv>`, and fictional development
+colleges live in dev_seed_data.py.
+"""
 
 DEPARTMENTS = [
     "Computer Science and Engineering",
