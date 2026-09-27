@@ -9,7 +9,7 @@ added phase by phase — see docs/development-phases.md.
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from src.core.config import settings
 from src.core.logging import configure_logging, get_logger
@@ -42,14 +42,23 @@ app.add_middleware(LoggingMiddleware)
 app.add_middleware(RequestIDMiddleware)
 
 
-@app.get("/", tags=["health"])
-def root() -> dict[str, str]:
+@app.get("/", tags=["root"])
+def root():
+    """Root endpoint welcoming visitors and providing API navigation."""
     return {
         "name": settings.APP_NAME,
-        "status": "ok",
+        "version": settings.APP_VERSION,
+        "status": "online",
+        "documentation": "/docs",
         "health": f"{settings.API_V1_PREFIX}/health",
-        "docs": "/docs",
+        "api_v1": settings.API_V1_PREFIX,
     }
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    """Quietly handle browser favicon requests with 204 No Content."""
+    return Response(status_code=204)
 
 
 @app.exception_handler(RequestValidationError)
@@ -64,9 +73,12 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     return JSONResponse(status_code=422, content={"detail": errors})
 
 
+# Include health check at both root (/health) and versioned prefix (/api/v1/health)
+app.include_router(health.router)
 app.include_router(health.router, prefix=settings.API_V1_PREFIX)
 app.include_router(auth.router, prefix=settings.API_V1_PREFIX)
 app.include_router(users.router, prefix=settings.API_V1_PREFIX)
 app.include_router(admin_verification.router, prefix=settings.API_V1_PREFIX)
 app.include_router(colleges.router, prefix=settings.API_V1_PREFIX)
 app.include_router(categories.router, prefix=settings.API_V1_PREFIX)
+

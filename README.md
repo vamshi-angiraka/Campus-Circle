@@ -32,38 +32,6 @@ CampusCircle/
 
 ## Setup
 
-### Windows (Command Prompt)
-
-```bat
-docker compose up -d postgres
-
-cd server
-py -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-copy .env.example .env
-alembic upgrade head
-python -m src.seed.seed_runner
-uvicorn src.main:app --reload
-```
-
-In a second Command Prompt, from the repository root:
-
-```bat
-cd client
-npm install
-copy .env.example .env
-npm run dev
-```
-
-Open http://localhost:5173. The API landing response is at
-http://localhost:8000/; its database-aware health check is at
-http://localhost:8000/api/v1/health. The frontend scripts call their local
-JavaScript entry points directly, so they also work when the project path
-contains shell metacharacters such as `&`.
-
-### macOS / Linux
-
 ```bash
 git clone <repo-url> && cd CampusCircle
 
