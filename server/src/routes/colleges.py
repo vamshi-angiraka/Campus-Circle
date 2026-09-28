@@ -10,5 +10,6 @@ router = APIRouter(prefix="/colleges", tags=["colleges"])
 
 @router.get("", response_model=list[CollegeOut])
 def list_colleges(db: DbSession) -> list[CollegeOut]:
-    colleges = db.execute(select(College).where(College.is_active.is_(True))).scalars().all()
-    return colleges
+    """Active colleges from PostgreSQL. Empty when none have been loaded."""
+    stmt = select(College).where(College.is_active.is_(True)).order_by(College.name)
+    return db.execute(stmt).scalars().all()

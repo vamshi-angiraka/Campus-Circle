@@ -33,8 +33,18 @@ class Settings(BaseSettings):
 
     # Security
     SECRET_KEY: str = "CHANGE_ME"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 720
     JWT_ALGORITHM: str = "HS256"
+    # Short-lived, purpose-limited tokens (never accepted by protected APIs).
+    REGISTRATION_TOKEN_EXPIRE_MINUTES: int = 30
+    PASSWORD_RESET_TOKEN_EXPIRE_MINUTES: int = 10
+
+    # Throttling. Login failures are tracked in PostgreSQL (login_attempts);
+    # the per-IP request limiter is in-process (see core/rate_limit.py).
+    RATE_LIMIT_ENABLED: bool = True
+    TRUST_PROXY_HEADERS: bool = False  # honour X-Forwarded-For (single trusted proxy)
+    LOGIN_MAX_FAILED_ATTEMPTS: int = 5
+    LOGIN_LOCKOUT_MINUTES: int = 15
 
     # Storage
     STORAGE_BACKEND: str = "local"  # "local" | "s3"
@@ -49,13 +59,35 @@ class Settings(BaseSettings):
     # Uploads
     MAX_IMAGE_SIZE_MB: int = 10
     ALLOWED_IMAGE_TYPES: str = "image/jpeg,image/png,image/webp"
+    ID_CARD_MAX_SIZE_MB: int = 5  # college ID verification evidence (PNG/JPG/JPEG only)
 
     # OTP
+    OTP_PROVIDER: str = "development"  # "development" | "twilio"
     OTP_EXPIRY_SECONDS: int = 300
     OTP_MAX_ATTEMPTS: int = 5
+    OTP_RESEND_COOLDOWN_SECONDS: int = 30
+    OTP_MAX_SENDS_PER_HOUR: int = 5
+
+    # SMS provider credentials (only read when OTP_PROVIDER="twilio")
+    TWILIO_ACCOUNT_SID: str = ""
+    TWILIO_AUTH_TOKEN: str = ""
+    TWILIO_FROM_NUMBER: str = ""
+    TWILIO_MESSAGING_SERVICE_SID: str = ""
 
     # Logging
     LOG_LEVEL: str = "INFO"
+
+    @property
+    def is_production(self) -> bool:
+        return self.APP_ENV.lower() == "production"
+
+    def validate_runtime(self) -> None:
+        """Fail fast on configuration that would make tokens forgeable."""
+        if self.is_production and (self.SECRET_KEY == "CHANGE_ME" or len(self.SECRET_KEY) < 32):
+            raise RuntimeError(
+                "SECRET_KEY must be set to a random value of at least 32 characters "
+                "when APP_ENV=production."
+            )
 
     @property
     def cors_origins_list(self) -> List[str]:

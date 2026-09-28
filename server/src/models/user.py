@@ -39,6 +39,8 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # College ID verification evidence — never publicly exposed.
     hall_ticket_number: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     college_id_card_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    # Object key of the PRIVATE college-ID image (never a public URL).
+    college_id_card_storage_key: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     verification_status: Mapped[str] = mapped_column(String(20), default="PENDING", nullable=False)
 
     college = relationship("College", back_populates="users")
