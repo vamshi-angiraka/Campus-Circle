@@ -1,2 +1,2 @@
 // profileService: wires up once the matching backend routes are implemented (see docs/development-phases.md).
-import api from './api';
+import _api from './api'; // kept for the next phase's implementation

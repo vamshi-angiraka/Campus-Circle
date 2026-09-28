@@ -1,73 +1,176 @@
 """
-OTP send/verify service, backed by a swappable provider abstraction.
-OTP codes are never stored in plaintext permanently — only a hash plus
-expiry is kept, in the same spirit as login_sessions.token_hash.
+Database-backed OTP lifecycle shared by registration and password reset.
+
+- 6 digits from `secrets.randbelow` (CSPRNG)
+- only an HMAC of the code is stored (see core.security.keyed_digest)
+- expiry, attempt cap, resend cooldown, hourly send cap
+- a new OTP invalidates every earlier unused OTP for the same phone + purpose
+- one-time use: `verified_at` on success, `consumed_at` once the flow completes
 """
-import hashlib
-import random
-from abc import ABC, abstractmethod
+import secrets
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import Session
+
 from src.core.config import settings
+from src.core.exceptions import RateLimitedError, ServiceUnavailableError, ValidationAppError
+from src.core.logging import get_logger
+from src.core.security import constant_time_equals, keyed_digest
+from src.models.otp_verification import OTPVerification
+from src.services.otp_provider import OTPDeliveryError, get_otp_provider
+
+logger = get_logger("otp.service")
+
+OTP_INVALID_MESSAGE = "The OTP you entered is incorrect. Please try again."
+OTP_EXPIRED_MESSAGE = "This OTP has expired. Please request a new one."
+OTP_LOCKED_MESSAGE = "Too many incorrect attempts. Please request a new OTP."
+OTP_UNIFORM_MESSAGE = "The OTP is incorrect or has expired. Please try again or request a new one."
+SMS_UNAVAILABLE_MESSAGE = "We couldn't send the OTP right now. Please try again in a moment."
 
 
-class OTPProvider(ABC):
-    @abstractmethod
-    def send(self, phone: str, code: str) -> None:
-        raise NotImplementedError
+@dataclass
+class SendResult:
+    sent: bool
+    resend_after_seconds: int
 
 
-class DevelopmentOTPProvider(OTPProvider):
-    """Logs the OTP instead of sending a real SMS. Never used in production."""
-    def send(self, phone: str, code: str) -> None:
-        from src.core.logging import get_logger
-        get_logger("otp.dev").info("Development OTP for %s generated (not sent via SMS).", phone)
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
-class ProductionOTPProvider(OTPProvider):
-    """Placeholder for a real SMS gateway integration (e.g. Twilio, MSG91).
-    Intentionally not configured — plug in real credentials via environment
-    variables before enabling this provider in production."""
-    def send(self, phone: str, code: str) -> None:
-        raise NotImplementedError(
-            "ProductionOTPProvider is not configured. Provide a real SMS gateway "
-            "integration before using this provider."
+def _hash_code(phone: str, purpose: str, code: str) -> str:
+    return keyed_digest("otp", purpose, phone, code)
+
+
+def _generate_code() -> str:
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def send_otp(db: Session, phone: str, purpose: str, *, silent_throttle: bool = False) -> SendResult:
+    """Create and deliver a new OTP.
+
+    With `silent_throttle` a throttled request is skipped and reported as not
+    sent instead of raising — the password-reset flow uses this so its response
+    looks identical for every phone number.
+    """
+    now = _now()
+    cooldown = settings.OTP_RESEND_COOLDOWN_SECONDS
+
+    latest = db.execute(
+        select(OTPVerification)
+        .where(OTPVerification.phone == phone, OTPVerification.purpose == purpose)
+        .order_by(OTPVerification.created_at.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+
+    if latest is not None:
+        elapsed = (now - latest.last_sent_at).total_seconds()
+        if elapsed < cooldown:
+            remaining = int(cooldown - elapsed) + 1
+            if silent_throttle:
+                return SendResult(sent=False, resend_after_seconds=remaining)
+            raise RateLimitedError(
+                f"Please wait {remaining} seconds before requesting another OTP.",
+                code="otp_cooldown", retry_after=remaining,
+            )
+
+    sends_last_hour = db.execute(
+        select(func.count()).select_from(OTPVerification).where(
+            OTPVerification.phone == phone,
+            OTPVerification.purpose == purpose,
+            OTPVerification.created_at > now - timedelta(hours=1),
+        )
+    ).scalar_one()
+    if sends_last_hour >= settings.OTP_MAX_SENDS_PER_HOUR:
+        if silent_throttle:
+            return SendResult(sent=False, resend_after_seconds=cooldown)
+        raise RateLimitedError(
+            "Too many OTP requests. Please try again later.",
+            code="otp_hourly_limit", retry_after=3600,
         )
 
+    db.execute(
+        update(OTPVerification)
+        .where(
+            OTPVerification.phone == phone,
+            OTPVerification.purpose == purpose,
+            OTPVerification.consumed_at.is_(None),
+            OTPVerification.invalidated_at.is_(None),
+        )
+        .values(invalidated_at=now)
+    )
 
-# In-memory store as a development placeholder. Swap for a Redis-backed or
-# database-backed store before production use — this does not survive restarts
-# and is not safe for multi-process deployments.
-_otp_store: dict[str, tuple[str, datetime, int]] = {}
+    code = _generate_code()
+    db.add(
+        OTPVerification(
+            phone=phone,
+            purpose=purpose,
+            code_hash=_hash_code(phone, purpose, code),
+            expires_at=now + timedelta(seconds=settings.OTP_EXPIRY_SECONDS),
+            max_attempts=settings.OTP_MAX_ATTEMPTS,
+            last_sent_at=now,
+        )
+    )
+    db.flush()
+
+    try:
+        get_otp_provider().send(phone, code)
+    except OTPDeliveryError as exc:
+        db.rollback()  # the new OTP (and the invalidation of older ones) is discarded
+        logger.error("OTP delivery failed: %s", exc)
+        raise ServiceUnavailableError(SMS_UNAVAILABLE_MESSAGE, code="sms_unavailable") from exc
+
+    db.commit()
+    return SendResult(sent=True, resend_after_seconds=cooldown)
 
 
-def _hash_code(code: str) -> str:
-    return hashlib.sha256(code.encode()).hexdigest()
+def verify_otp(
+    db: Session, phone: str, purpose: str, code: str, *, uniform_errors: bool = False
+) -> OTPVerification:
+    """Validate `code`; on success mark the OTP verified and return it.
 
+    `uniform_errors` collapses every failure into one message/status so the
+    password-reset flow cannot be used to learn whether an account exists.
+    """
+    now = _now()
 
-def get_provider() -> OTPProvider:
-    return DevelopmentOTPProvider() if settings.APP_ENV != "production" else ProductionOTPProvider()
+    def fail(message: str, error_code: str, *, limited: bool = False):
+        if uniform_errors:
+            return ValidationAppError(OTP_UNIFORM_MESSAGE, code="otp_invalid")
+        if limited:
+            return RateLimitedError(message, code=error_code)
+        return ValidationAppError(message, code=error_code)
 
+    otp = db.execute(
+        select(OTPVerification)
+        .where(
+            OTPVerification.phone == phone,
+            OTPVerification.purpose == purpose,
+            OTPVerification.consumed_at.is_(None),
+            OTPVerification.invalidated_at.is_(None),
+            OTPVerification.verified_at.is_(None),
+        )
+        .order_by(OTPVerification.created_at.desc())
+        .limit(1)
+        .with_for_update()
+    ).scalar_one_or_none()
 
-def generate_and_send_otp(phone: str) -> None:
-    code = f"{random.randint(0, 999999):06d}"
-    expires_at = datetime.now(timezone.utc) + timedelta(seconds=settings.OTP_EXPIRY_SECONDS)
-    _otp_store[phone] = (_hash_code(code), expires_at, 0)
-    get_provider().send(phone, code)
+    if otp is None:
+        raise fail(OTP_INVALID_MESSAGE, "otp_invalid")
+    if otp.attempt_count >= otp.max_attempts:
+        db.rollback()
+        raise fail(OTP_LOCKED_MESSAGE, "otp_locked", limited=True)
+    if now > otp.expires_at:
+        db.rollback()
+        raise fail(OTP_EXPIRED_MESSAGE, "otp_expired")
 
+    if not constant_time_equals(_hash_code(phone, purpose, code), otp.code_hash):
+        otp.attempt_count += 1
+        db.commit()
+        raise fail(OTP_INVALID_MESSAGE, "otp_invalid")
 
-def verify_otp(phone: str, code: str) -> bool:
-    entry = _otp_store.get(phone)
-    if entry is None:
-        return False
-    code_hash, expires_at, attempts = entry
-    if attempts >= settings.OTP_MAX_ATTEMPTS:
-        return False
-    if datetime.now(timezone.utc) > expires_at:
-        del _otp_store[phone]
-        return False
-    if _hash_code(code) != code_hash:
-        _otp_store[phone] = (code_hash, expires_at, attempts + 1)
-        return False
-    del _otp_store[phone]
-    return True
+    otp.verified_at = now
+    db.commit()
+    return otp
